@@ -1,0 +1,38 @@
+package org.firstinspires.ftc.teamcode;
+
+import com.qualcomm.robotcore.hardware.HardwareMap;
+import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName;
+import org.firstinspires.ftc.vision.VisionPortal;
+import org.firstinspires.ftc.vision.apriltag.AprilTagClusterDetection;
+import org.firstinspires.ftc.vision.apriltag.AprilTagDetection;
+import org.firstinspires.ftc.vision.apriltag.AprilTagProcessor;
+
+public class cameraTestingTeleOp {
+    private final AprilTagProcessor aprilTag;
+    private final VisionPortal portal;
+
+    public cameraTestingTeleOp(HardwareMap hardwareMap) {
+        aprilTag = AprilTagProcessor.easyCreateWithDefaults();
+        portal = VisionPortal.easyCreateWithDefaults(
+                hardwareMap.get(WebcamName.class, "Webcam 1"), aprilTag);
+    }
+
+    // alliance is "RED" or "BLUE". Returns null if no upright hive cell is seen.
+    public AprilTagClusterDetection getHive(String alliance) {
+        for (AprilTagDetection d : aprilTag.getDetections()) {
+            if (d instanceof AprilTagClusterDetection) {
+                AprilTagClusterDetection c = (AprilTagClusterDetection) d;
+                if (c.metadata.name.toUpperCase().startsWith(alliance)
+                        && c.ftcPose != null
+                        && Math.abs(c.ftcPose.roll) < 90) {
+                    return c;
+                }
+            }
+        }
+        return null;
+    }
+
+    public void close() {
+        portal.close();
+    }
+}

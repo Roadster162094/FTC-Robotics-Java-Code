@@ -1,0 +1,33 @@
+package org.firstinspires.ftc.teamcode.autos;
+
+import com.pedropathing.api.PoseFactory;
+import com.pedropathing.math.Pose;
+
+public class posesForSoloAuto {
+
+    public static final PoseFactory poseFactory = PoseFactory.degrees();
+
+    public static final Pose start = poseFactory.of(56.2532, 7.7468, 90);
+    public static final Pose start_2 = poseFactory.of(56.2532, 7.7468, 90);
+    public static final Pose gottoPollenStart = poseFactory.of(56.2532, 7.7468, 90);
+    public static final Pose gottoPollen = poseFactory.of(19.7499, 45.89, 0);
+    public static final Pose grabPollenStart = poseFactory.of(19.7499, 45.89, 0);
+    public static final Pose grabPollen = poseFactory.of(14.0389, 45.89, 0);
+    public static final Pose backupStart = poseFactory.of(14.0389, 45.89, 0);
+    public static final Pose backup = poseFactory.of(19.75, 45.89, 0);
+    public static final Pose positionShootStart = poseFactory.of(19.75, 45.89, 0);
+    public static final Pose positionShoot = poseFactory.of(47.5564, 122.9886, 285);
+    public static final Pose positionShootControl1 = poseFactory.of(26.4039, 99.8434, 0);
+    public static final Pose morePollenStart = poseFactory.of(47.5564, 122.9886, 285);
+    public static final Pose morePollen = poseFactory.of(46.739, 125.0508, 270);
+    public static final Pose grab2ndPollenStart = poseFactory.of(46.739, 125.0508, 270);
+    public static final Pose grab2ndPollen = poseFactory.of(46.8214, 129.1287, 270);
+    public static final Pose aimStart = poseFactory.of(46.8214, 129.1287, 270);
+    public static final Pose aim = poseFactory.of(46.8732, 123.1122, 285);
+
+    public static final Pose shoot = poseFactory.of(46.87, 123.11, 285);
+    public static final Pose moveStart = poseFactory.of(46.87, 123.11, 270);
+
+    public static final Pose move = poseFactory.of(4.6172, 98.0248, 90);
+    public static final Pose moveControl1 = poseFactory.of(30.5888, 85.202, 0);
+}

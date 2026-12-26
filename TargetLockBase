@@ -1,0 +1,411 @@
+package org.firstinspires.ftc.teamcode.targetLockTeleOps;
+
+import com.qualcomm.hardware.gobilda.GoBildaPinpointDriver;
+import com.qualcomm.robotcore.eventloop.opmode.OpMode;
+import com.qualcomm.robotcore.hardware.CRServo;
+import com.qualcomm.robotcore.hardware.DcMotor;
+import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.DcMotorSimple;
+import com.qualcomm.robotcore.hardware.PIDFCoefficients;
+
+import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName;
+import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
+import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
+import org.firstinspires.ftc.robotcore.external.navigation.Pose2D;
+import org.firstinspires.ftc.teamcode.shooter.BioBuzzDipShooter;
+import org.firstinspires.ftc.teamcode.shooter.BioBuzzShooter;
+import org.firstinspires.ftc.vision.VisionPortal;
+import org.firstinspires.ftc.vision.apriltag.AprilTagClusterDetection;
+import org.firstinspires.ftc.vision.apriltag.AprilTagDetection;
+import org.firstinspires.ftc.vision.apriltag.AprilTagProcessor;
+
+import java.util.List;
+
+/**
+ * Shared code for the Red and Blue target-lock TeleOps.
+ *
+ * Gamepad 1 (driver):  left stick = drive/strafe, right stick X = turn,
+ *                      left bumper = slow mode, Y = re-zero field heading
+ * Gamepad 2 (shooter): A = intake, B = out-take, right bumper = arm up/down,
+ *                      left trigger = auto aim, right trigger = shoot
+ *
+ * Nothing in loop() sleeps or waits, so driving, aiming and shooting run together.
+ */
+public abstract class TargetLockBase extends OpMode {
+
+    /** "R" for red, "B" for blue: the first letter of the cluster name. */
+    protected abstract String alliancePrefix();
+
+    // ---------------- AIM TUNING (starting guesses, NOT measured) ----------------
+    static final double AIM_KP = 0.015;          // turn power per degree of error
+    static final double AIM_KI = 0.0;
+    static final double AIM_KD = 0.0;            // turn power per deg/s of rotation
+    static final double AIM_I_LIMIT = 0.15;      // max turn power from the I term
+    static final double AIM_MAX_TURN = 0.40;
+    static final double AIM_MIN_TURN = 0.0;      // raise if it stalls just short of the target
+    static final double AIM_TOLERANCE_DEG = 2.0; // "on target" window
+    static final double BEARING_OFFSET_DEG = 0.0;// + aims further left, - further right
+    static final double TARGET_TIMEOUT_S = 0.35; // drop a target not seen for this long
+    static final int    MIN_CLUSTER_PERCENT = 25;
+
+    // ---------------- DRIVE ----------------
+    static final boolean FIELD_CENTRIC = true;
+    static final double SLOW_FACTOR = 0.3;
+    static final double DEADBAND = 0.05;
+    static final double TRIGGER_THRESHOLD = 0.5;
+
+    // ---------------- INTAKE (matches BioBuzzMultiPlayerDipShooter) ----------------
+    static final double INTAKE_POWER = 0.85;
+    static final double INTAKE_SIGN = -1.0;      // sign that pulls balls IN (main intake motor)
+    static final double SERVO_SIGN = -1.0;       // sign that pulls balls IN (two intake servos)
+
+    // ---------------- ARM (FILL THESE IN) ----------------
+    static final String ARM_LEFT_NAME = "left_arm_motor";   // placeholder name
+    static final String ARM_RIGHT_NAME = "right_arm_motor"; // placeholder name
+    static final DcMotorSimple.Direction ARM_LEFT_DIR = DcMotorSimple.Direction.FORWARD;
+    static final DcMotorSimple.Direction ARM_RIGHT_DIR = DcMotorSimple.Direction.REVERSE;
+    static final int ARM_DOWN_TICKS = 0;         // 0 = arm disabled until you measure this
+    static final double ARM_POWER = 0.3;
+
+    private DcMotor leftFront, rightFront, leftBack, rightBack, intake, armLeft, armRight;
+    private DcMotorEx launcher;
+    private CRServo windmill, leftIntakeServo, rightIntakeServo;
+    private GoBildaPinpointDriver pinpoint;
+    private VisionPortal portal;
+    private AprilTagProcessor aprilTag;
+
+    // Pose
+    private double x, y, heading, headingRate, headingZero, lastHeading, lastTime;
+
+    // Drive
+    private boolean slow;
+
+    // Vision
+    private boolean haveTarget;
+    private double targetHeading, lastSeen;
+    private String clusterName = "none";
+    private double bearing, range, roll;
+    private int percent;
+
+    // Aim
+    private double error, integral, aimOutput;
+
+    // Shooter
+    private enum Shot { IDLE, SPINNING_UP, FEEDING, CLEARING }
+    private Shot shot = Shot.IDLE;
+    private double shotStateStart;
+    private int shotsFired;
+
+    // Intake and arm
+    private int intakeMode;                       // 1 = in, -1 = out, 0 = off
+    private boolean armDown;
+
+    @Override
+    public void init() {
+        leftFront = hardwareMap.get(DcMotor.class, "left_front_drive");
+        rightFront = hardwareMap.get(DcMotor.class, "right_front_drive");
+        leftBack = hardwareMap.get(DcMotor.class, "left_back_drive");
+        rightBack = hardwareMap.get(DcMotor.class, "right_back_drive");
+        leftFront.setDirection(DcMotorSimple.Direction.REVERSE);
+        leftBack.setDirection(DcMotorSimple.Direction.REVERSE);
+        rightFront.setDirection(DcMotorSimple.Direction.FORWARD);
+        rightBack.setDirection(DcMotorSimple.Direction.FORWARD);
+        for (DcMotor m : new DcMotor[]{leftFront, rightFront, leftBack, rightBack}) {
+            m.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        }
+
+        intake = hardwareMap.get(DcMotor.class, "intake");
+        intake.setDirection(DcMotorSimple.Direction.REVERSE);
+        intake.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        windmill = hardwareMap.get(CRServo.class, "windmill_servo");
+        leftIntakeServo = hardwareMap.get(CRServo.class, "left_intake_servo");
+        rightIntakeServo = hardwareMap.get(CRServo.class, "right_intake_servo");
+        rightIntakeServo.setDirection(DcMotorSimple.Direction.REVERSE);
+
+        launcher = hardwareMap.get(DcMotorEx.class, "launcher");
+        launcher.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+        launcher.setPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER,
+                new PIDFCoefficients(40, 0, 0, 12.5));
+
+        armLeft = setUpArm(ARM_LEFT_NAME, ARM_LEFT_DIR);
+        armRight = setUpArm(ARM_RIGHT_NAME, ARM_RIGHT_DIR);
+
+        // Same values as pedro/Constants.java
+        pinpoint = hardwareMap.get(GoBildaPinpointDriver.class, "pinpoint");
+        pinpoint.setOffsets(-6.598537174735482, -9.117569210022452, DistanceUnit.INCH);
+        pinpoint.setEncoderResolution(GoBildaPinpointDriver.GoBildaOdometryPods.goBILDA_4_BAR_POD);
+        pinpoint.setEncoderDirections(GoBildaPinpointDriver.EncoderDirection.FORWARD,
+                GoBildaPinpointDriver.EncoderDirection.REVERSED);
+        pinpoint.resetPosAndIMU();               // keep the robot still during init
+
+        aprilTag = new AprilTagProcessor.Builder().build();
+        portal = new VisionPortal.Builder()
+                .setCamera(hardwareMap.get(WebcamName.class, "Webcam1"))
+                .addProcessor(aprilTag)
+                .build();
+
+        telemetry.addData("Alliance", alliancePrefix().equals("R") ? "RED" : "BLUE");
+        telemetry.addLine("Keep robot still, arm UP");
+    }
+
+    private DcMotor setUpArm(String name, DcMotorSimple.Direction direction) {
+        DcMotor arm = hardwareMap.tryGet(DcMotor.class, name);
+        if (arm == null) return null;
+        arm.setDirection(direction);
+        arm.setMode(DcMotor.RunMode.STOP_AND_RESET_ENCODER);
+        if (ARM_DOWN_TICKS == 0) {
+            // Unpowered so you can move it by hand and read the ticks
+            arm.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+            arm.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
+            arm.setPower(0);
+        } else {
+            arm.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+            arm.setTargetPosition(0);
+            arm.setMode(DcMotor.RunMode.RUN_TO_POSITION);
+            arm.setPower(ARM_POWER);
+        }
+        return arm;
+    }
+
+    @Override
+    public void init_loop() {
+        pinpoint.update();
+        telemetry.addData("Alliance", alliancePrefix().equals("R") ? "RED" : "BLUE");
+        telemetry.addData("Pinpoint", pinpoint.getDeviceStatus());
+        telemetry.addData("Camera", portal.getCameraState());
+    }
+
+    @Override
+    public void start() {
+        lastTime = getRuntime();
+        aprilTag.getFreshDetections();           // throw away anything seen during init
+    }
+
+    @Override
+    public void loop() {
+        double now = getRuntime();
+        double dt = Math.max(now - lastTime, 0.001);
+        lastTime = now;
+
+        updatePose(dt);
+        updateTarget(now);
+        boolean aiming = gamepad2.left_trigger > TRIGGER_THRESHOLD;
+        updateAim(aiming, dt);
+        drive(aiming && haveTarget);
+        updateIntake();
+        updateShooter(aiming, now);
+        updateArm();
+        updateTelemetry(aiming, now);
+    }
+
+    private void updatePose(double dt) {
+        pinpoint.update();
+        Pose2D pose = pinpoint.getPosition();
+        x = pose.getX(DistanceUnit.INCH);
+        y = pose.getY(DistanceUnit.INCH);
+        heading = pose.getHeading(AngleUnit.DEGREES);
+        headingRate = wrap(heading - lastHeading) / dt;
+        lastHeading = heading;
+    }
+
+    private void updateTarget(double now) {
+        List<AprilTagDetection> detections = aprilTag.getFreshDetections(); // null = no new frame
+        if (detections != null) {
+            AprilTagClusterDetection best = null;
+            boolean lockedCellTipped = false;
+            for (AprilTagDetection d : detections) {
+                if (!(d instanceof AprilTagClusterDetection) || d.ftcPose == null) continue;
+                AprilTagClusterDetection c = (AprilTagClusterDetection) d;
+                if (!c.metadata.name.toUpperCase().startsWith(alliancePrefix())) continue;
+                if (Math.abs(c.ftcPose.roll) >= 90) {      // upside down = not scorable
+                    if (c.metadata.name.equals(clusterName)) lockedCellTipped = true;
+                    continue;
+                }
+                if (c.percentClusterFound < MIN_CLUSTER_PERCENT) continue;
+                if (best == null || c.percentClusterFound > best.percentClusterFound
+                        || (c.percentClusterFound == best.percentClusterFound
+                        && Math.abs(c.ftcPose.bearing) < Math.abs(best.ftcPose.bearing))) {
+                    best = c;
+                }
+            }
+            if (best != null) {
+                clusterName = best.metadata.name;
+                bearing = best.ftcPose.bearing;             // + = target is to the left
+                range = best.ftcPose.range;
+                roll = best.ftcPose.roll;
+                percent = (int) best.percentClusterFound;
+                targetHeading = wrap(heading + bearing + BEARING_OFFSET_DEG);
+                lastSeen = now;
+                haveTarget = true;
+            } else if (lockedCellTipped) {
+                haveTarget = false;
+            }
+        }
+        if (haveTarget && now - lastSeen > TARGET_TIMEOUT_S) haveTarget = false;
+    }
+
+    private void updateAim(boolean aiming, double dt) {
+        error = haveTarget ? wrap(targetHeading - heading) : 0;
+        if (!aiming || !haveTarget) {
+            integral = 0;
+            aimOutput = 0;
+            return;
+        }
+        double pd = AIM_KP * error - AIM_KD * headingRate;
+        // Anti-windup: only integrate while the output is not saturated
+        if (AIM_KI > 0 && Math.abs(pd + AIM_KI * integral) < AIM_MAX_TURN) {
+            integral = clip(integral + error * dt, AIM_I_LIMIT / AIM_KI);
+        }
+        double out = pd + AIM_KI * integral;         // + = turn left (counterclockwise)
+        if (Math.abs(error) <= AIM_TOLERANCE_DEG) out = 0;
+        else if (Math.abs(out) < AIM_MIN_TURN) out = Math.signum(out) * AIM_MIN_TURN;
+        aimOutput = clip(out, AIM_MAX_TURN);
+    }
+
+    private void drive(boolean autoTurn) {
+        if (gamepad1.leftBumperWasPressed()) slow = !slow;
+        if (gamepad1.yWasPressed()) headingZero = heading;
+        double scale = slow ? SLOW_FACTOR : 1.0;
+
+        double forward = curve(-gamepad1.left_stick_y) * scale;
+        double right = curve(gamepad1.left_stick_x) * scale;
+        double turn = curve(gamepad1.right_stick_x) * scale; // + = clockwise
+
+        if (FIELD_CENTRIC) {
+            double h = Math.toRadians(wrap(heading - headingZero));
+            double robotForward = forward * Math.cos(h) - right * Math.sin(h);
+            double robotRight = forward * Math.sin(h) + right * Math.cos(h);
+            forward = robotForward;
+            right = robotRight;
+        }
+        if (autoTurn) turn = -aimOutput;
+
+        // Shrink translation first so the aim correction is never scaled away
+        double translation = Math.abs(forward) + Math.abs(right);
+        double room = 1.0 - Math.abs(turn);
+        if (translation > room) {
+            forward *= room / translation;
+            right *= room / translation;
+        }
+
+        leftFront.setPower(forward + right + turn);
+        rightFront.setPower(forward - right - turn);
+        leftBack.setPower(forward - right + turn);
+        rightBack.setPower(forward + right - turn);
+    }
+
+    private void updateIntake() {
+        if (gamepad2.aWasPressed()) intakeMode = intakeMode == 1 ? 0 : 1;
+        if (gamepad2.bWasPressed()) intakeMode = intakeMode == -1 ? 0 : -1;
+    }
+
+    private void updateShooter(boolean aiming, double now) {
+        boolean held = gamepad2.right_trigger > TRIGGER_THRESHOLD;
+        double target = BioBuzzShooter.LAUNCHER_TARGET_VELOCITY;
+        double velocity = launcher.getVelocity();
+        boolean atSpeed = Math.abs(velocity - target) <= BioBuzzDipShooter.VELOCITY_TOLERANCE;
+        // While aiming, only fire with a live target inside the tolerance
+        boolean aimOk = !aiming || (haveTarget && Math.abs(error) <= AIM_TOLERANCE_DEG);
+
+        if (!held) {
+            launcher.setVelocity(0);
+            shot = Shot.IDLE;
+        } else {
+            launcher.setVelocity(target);
+            switch (shot) {
+                case IDLE:
+                    shotsFired = 0;
+                    setShot(Shot.SPINNING_UP, now);
+                    break;
+                case SPINNING_UP:
+                    if (atSpeed && aimOk) setShot(Shot.FEEDING, now);
+                    break;
+                case FEEDING:
+                    if (!aimOk) {
+                        setShot(Shot.SPINNING_UP, now);
+                    } else if (velocity < target - BioBuzzDipShooter.SHOT_DIP) {
+                        shotsFired++;
+                        setShot(Shot.CLEARING, now);
+                    } else if (now - shotStateStart > BioBuzzDipShooter.FEED_TIMEOUT) {
+                        setShot(Shot.SPINNING_UP, now);
+                    }
+                    break;
+                case CLEARING:
+                    if ((now - shotStateStart) * 1000 >= BioBuzzDipShooter.SHOT_CLEAR_MS) {
+                        setShot(Shot.SPINNING_UP, now);
+                    }
+                    break;
+            }
+        }
+
+        boolean feeding = shot == Shot.FEEDING || shot == Shot.CLEARING;
+        windmill.setPower(feeding ? BioBuzzShooter.FEED_POWER : 0);
+        double in = feeding ? BioBuzzShooter.FEED_POWER : intakeMode * INTAKE_POWER;
+        intake.setPower(INTAKE_SIGN * in);
+        leftIntakeServo.setPower(SERVO_SIGN * in);
+        rightIntakeServo.setPower(SERVO_SIGN * in);
+    }
+
+    private void setShot(Shot next, double now) {
+        shot = next;
+        shotStateStart = now;
+    }
+
+    private void updateArm() {
+        if (gamepad2.rightBumperWasPressed() && ARM_DOWN_TICKS != 0) {
+            armDown = !armDown;
+            int position = armDown ? ARM_DOWN_TICKS : 0;
+            if (armLeft != null) armLeft.setTargetPosition(position);
+            if (armRight != null) armRight.setTargetPosition(position);
+        }
+    }
+
+    private void updateTelemetry(boolean aiming, double now) {
+        telemetry.addData("Alliance / cluster", "%s / %s", alliancePrefix(), clusterName);
+        telemetry.addData("Target", haveTarget ? "VALID" : "NONE");
+        if (haveTarget) {
+            telemetry.addData("Age (s)", "%.2f", now - lastSeen);
+            telemetry.addData("Bearing / range / roll", "%.1f deg / %.1f in / %.0f deg", bearing, range, roll);
+            telemetry.addData("Cluster found", "%d%%", percent);
+        }
+        telemetry.addData("Aim", aiming ? (haveTarget ? "LOCKING" : "NO TARGET") : "off");
+        telemetry.addData("Error / output", "%.1f deg / %.2f", error, aimOutput);
+        telemetry.addData("Pinpoint", "%s  X %.1f  Y %.1f  H %.1f",
+                pinpoint.getDeviceStatus(), x, y, heading);
+        double velocity = launcher.getVelocity();
+        boolean ready = Math.abs(velocity - BioBuzzShooter.LAUNCHER_TARGET_VELOCITY)
+                <= BioBuzzDipShooter.VELOCITY_TOLERANCE;
+        telemetry.addData("Flywheel", "%.0f / %d  %s", velocity,
+                BioBuzzShooter.LAUNCHER_TARGET_VELOCITY, ready ? "READY" : "not ready");
+        telemetry.addData("Feeder", "%s, shots %d", shot, shotsFired);
+        telemetry.addData("Camera", portal.getCameraState());
+        telemetry.addData("Arm ticks L/R", "%s / %s%s",
+                armLeft == null ? "not found" : String.valueOf(armLeft.getCurrentPosition()),
+                armRight == null ? "not found" : String.valueOf(armRight.getCurrentPosition()),
+                ARM_DOWN_TICKS == 0 ? "  (arm disabled)" : "");
+    }
+
+    @Override
+    public void stop() {
+        for (DcMotor m : new DcMotor[]{leftFront, rightFront, leftBack, rightBack,
+                launcher, intake, armLeft, armRight}) {
+            if (m != null) m.setPower(0);
+        }
+        for (CRServo s : new CRServo[]{windmill, leftIntakeServo, rightIntakeServo}) {
+            if (s != null) s.setPower(0);
+        }
+        if (portal != null) portal.close();
+    }
+
+    private static double curve(double v) {
+        return Math.abs(v) < DEADBAND ? 0 : v * Math.abs(v);
+    }
+
+    private static double clip(double v, double limit) {
+        return Math.max(-limit, Math.min(limit, v));
+    }
+
+    private static double wrap(double degrees) {
+        return Math.IEEEremainder(degrees, 360.0);
+    }
+}

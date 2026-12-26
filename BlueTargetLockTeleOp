@@ -1,0 +1,10 @@
+package org.firstinspires.ftc.teamcode.targetLockTeleOps;
+import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
+
+@TeleOp(name = "Target Lock - BLUE", group = "TargetLock")
+public class BlueTargetLockTeleOp extends TargetLockBase {
+    @Override
+    protected String alliancePrefix() {
+        return "B";
+    }
+}
